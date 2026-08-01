@@ -884,7 +884,25 @@ function resolveClaudeAuthMethod(): 'subscription' | 'api-key' | 'gateway' {
 
 const DEFAULT_SERVER_RUNTIME_BASE_URL = 'http://127.0.0.1:37877';
 
-async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
+function persistRuntimeOrAbort(
+  runtime: RuntimeId,
+  summary: InstallSummary,
+): void {
+  const wrote = mergeSettingsOrWarn(
+    { CLAUDE_MEM_RUNTIME: runtime },
+    `the ${runtime} runtime selection`,
+  );
+  if (!wrote) {
+    installerError(ErrorSeverity.ABORT, {
+      component: 'runtime-settings',
+      phase: 'runtime-selection',
+      cause: new Error(`Could not persist the ${runtime} runtime selection`),
+      remediation: 'Repair or restore ~/.claude-mem/settings.json, then rerun the installer.',
+    }, summary);
+  }
+}
+
+async function promptRuntime(options: InstallOptions, summary: InstallSummary): Promise<RuntimeId> {
   // #2543 — non-interactive runtime selection via `--runtime`. When the flag is
   // present we never prompt and never fall back to the worker path: we resolve
   // the requested runtime deterministically and, for the server runtime, plan +
@@ -896,15 +914,15 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
       process.exit(1);
     }
     if (requested === 'server') {
-      await setupServerRuntimeNonInteractive(options);
+      await setupServerRuntimeNonInteractive(options, summary);
       return 'server';
     }
-    mergeSettingsOrWarn({ CLAUDE_MEM_RUNTIME: 'worker' }, 'the worker runtime selection');
+    persistRuntimeOrAbort('worker', summary);
     return 'worker';
   }
 
   if (!isInteractive) {
-    mergeSettingsOrWarn({ CLAUDE_MEM_RUNTIME: 'worker' }, 'the worker runtime selection');
+    persistRuntimeOrAbort('worker', summary);
     return 'worker';
   }
 
@@ -922,9 +940,7 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
     process.exit(0);
   }
 
-  mergeSettingsOrWarn({
-    CLAUDE_MEM_RUNTIME: selected,
-  }, 'the runtime selection');
+  persistRuntimeOrAbort(selected, summary);
 
   if (selected === 'server') {
     await maybeBootstrapServerApiKey();
@@ -937,13 +953,21 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
 // provisioner executes); key generation reuses the same bootstrap path as the
 // interactive flow (createServerApiKey via server-bootstrap), and the IDE MCP
 // config target is recorded in settings so hooks resolve the server runtime.
-async function setupServerRuntimeNonInteractive(options: InstallOptions): Promise<void> {
+async function setupServerRuntimeNonInteractive(options: InstallOptions, summary: InstallSummary): Promise<void> {
   const serverBaseUrl = (options.serverUrl ?? '').trim() || DEFAULT_SERVER_RUNTIME_BASE_URL;
 
-  mergeSettingsOrWarn(
+  const wrote = mergeSettingsOrWarn(
     { CLAUDE_MEM_RUNTIME: 'server', CLAUDE_MEM_SERVER_URL: serverBaseUrl },
     'the server runtime selection',
   );
+  if (!wrote) {
+    installerError(ErrorSeverity.ABORT, {
+      component: 'runtime-settings',
+      phase: 'runtime-selection',
+      cause: new Error('Could not persist the server runtime selection'),
+      remediation: 'Repair or restore ~/.claude-mem/settings.json, then rerun the installer.',
+    }, summary);
+  }
 
   log.info(
     'Server runtime selected. Bring up the bundled stack with '
@@ -1614,7 +1638,7 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     selectedIDEs = ['claude-code'];
   }
 
-  const selectedRuntime = await promptRuntime(options);
+  const selectedRuntime = await promptRuntime(options, summary);
   const selectedProvider = await promptProvider(options);
   if (selectedProvider === 'claude') {
     await promptClaudeModel(options);
