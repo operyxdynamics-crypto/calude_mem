@@ -82,14 +82,32 @@ describe('Cursor MCP Configuration', () => {
       expect(config.mcpServers['claude-mem'].args).toEqual([newPath]);
     });
 
-    it('recovers from corrupt mcp.json', () => {
+    it('throws on corrupt mcp.json and leaves bytes unchanged', () => {
       mkdirSync(join(tempDir, '.cursor'), { recursive: true });
-      writeFileSync(mcpJsonPath, 'not valid json {{{{');
+      const corruptBytes = 'not valid json {{{{';
+      writeFileSync(mcpJsonPath, corruptBytes);
 
-      configureCursorMcp(mcpJsonPath, mcpServerPath);
+      expect(() => configureCursorMcp(mcpJsonPath, mcpServerPath)).toThrow();
 
-      const config: CursorMcpConfig = JSON.parse(readFileSync(mcpJsonPath, 'utf-8'));
-      expect(config.mcpServers['claude-mem']).toBeDefined();
+      expect(readFileSync(mcpJsonPath, 'utf-8')).toBe(corruptBytes);
+    });
+
+    it('throws on a root array and leaves bytes unchanged', () => {
+      mkdirSync(join(tempDir, '.cursor'), { recursive: true });
+      const original = '["sentinel"]';
+      writeFileSync(mcpJsonPath, original);
+
+      expect(() => configureCursorMcp(mcpJsonPath, mcpServerPath)).toThrow();
+      expect(readFileSync(mcpJsonPath, 'utf-8')).toBe(original);
+    });
+
+    it('throws on an mcpServers array and leaves bytes unchanged', () => {
+      mkdirSync(join(tempDir, '.cursor'), { recursive: true });
+      const original = JSON.stringify({ mcpServers: ['sentinel'] });
+      writeFileSync(mcpJsonPath, original);
+
+      expect(() => configureCursorMcp(mcpJsonPath, mcpServerPath)).toThrow();
+      expect(readFileSync(mcpJsonPath, 'utf-8')).toBe(original);
     });
 
     it('handles mcp.json with missing mcpServers key', () => {

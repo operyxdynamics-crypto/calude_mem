@@ -27,7 +27,7 @@ import { createHash, randomBytes } from 'crypto';
 import { chmodSync, existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { logger } from '../../utils/logger.js';
-import { readJsonFileWithBom, writeJsonFileAtomic } from '../../shared/atomic-json.js';
+import { readJsonFileWithBom, selectSettingsTarget, writeJsonFileAtomic } from '../../shared/atomic-json.js';
 import { createPostgresPool, type PostgresPool } from '../../storage/postgres/pool.js';
 import { parsePostgresConfig } from '../../storage/postgres/config.js';
 import { PostgresAuthRepository } from '../../storage/postgres/auth.js';
@@ -103,22 +103,54 @@ export async function bootstrapServerApiKey(
   }
 }
 
+export async function revokeServerApiKey(
+  apiKeyId: string,
+  pool?: PostgresPool,
+): Promise<void> {
+  const closePool = pool === undefined;
+  const activePool = pool ?? buildPoolFromEnv();
+  try {
+    await activePool.query(
+      `UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`,
+      [apiKeyId],
+    );
+  } finally {
+    if (closePool) {
+      await activePool.end().catch(() => undefined);
+    }
+  }
+}
+
 export interface RotateOptions {
   previousApiKeyId?: string | null;
   pool?: PostgresPool;
+  beforeRevoke?: (result: BootstrapResult) => void | Promise<void>;
 }
 
 export async function rotateServerApiKey(options: RotateOptions = {}): Promise<BootstrapResult> {
   const closePool = options.pool === undefined;
   const pool = options.pool ?? buildPoolFromEnv();
   try {
-    if (options.previousApiKeyId) {
-      await pool.query(
-        `UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`,
-        [options.previousApiKeyId],
-      );
+    const result = await bootstrapServerApiKey({ pool, closePool: false });
+    let beforeRevokeCompleted = options.beforeRevoke === undefined;
+    try {
+      if (options.beforeRevoke) {
+        await options.beforeRevoke(result);
+        beforeRevokeCompleted = true;
+      }
+      if (options.previousApiKeyId) {
+        await pool.query(
+          `UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`,
+          [options.previousApiKeyId],
+        );
+      }
+    } catch (error) {
+      if (!beforeRevokeCompleted) {
+        await revokeServerApiKey(result.apiKeyId, pool).catch(() => undefined);
+      }
+      throw error;
     }
-    return await bootstrapServerApiKey({ pool, closePool: false });
+    return result;
   } finally {
     if (closePool) {
       await pool.end().catch(() => undefined);
@@ -126,10 +158,20 @@ export async function rotateServerApiKey(options: RotateOptions = {}): Promise<B
   }
 }
 
+export function canPersistServerSettings(settingsPath: string): boolean {
+  if (!existsSync(settingsPath)) return true;
+  try {
+    const parsed = readJsonFileWithBom<unknown>(settingsPath);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
 export function persistServerSettings(
   settingsPath: string,
-  values: { apiKey: string; projectId: string; serverBaseUrl?: string },
-): void {
+  values: { apiKey: string; projectId: string; serverBaseUrl?: string; previousApiKeyId?: string | null },
+): boolean {
   const dir = dirname(settingsPath);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
@@ -137,13 +179,28 @@ export function persistServerSettings(
 
   let existing: Record<string, unknown> = {};
   if (existsSync(settingsPath)) {
+    let parsed: unknown;
     try {
-      existing = readJsonFileWithBom<Record<string, unknown>>(settingsPath);
+      parsed = readJsonFileWithBom<unknown>(settingsPath);
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      logger.warn('HOOK', 'Failed to read existing settings file; starting fresh', { settingsPath }, err);
-      existing = {};
+      logger.warn(
+        'HOOK',
+        'Failed to read existing settings file; leaving file unchanged. Repair or restore the file and rerun the installer.',
+        { settingsPath },
+        err,
+      );
+      return false;
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      logger.warn(
+        'HOOK',
+        'Existing settings file is not a JSON object; leaving file unchanged. Repair or restore the file and rerun the installer.',
+        { settingsPath },
+      );
+      return false;
+    }
+    existing = parsed as Record<string, unknown>;
   }
   // Settings file format: support both the flat shape (modern) and the
   // env-nested shape (Claude-Code-style: { env: {...}, hooks: [...], ... }).
@@ -152,9 +209,7 @@ export function persistServerSettings(
   // place. We then write the full `existing` document below (NOT `flat`), so
   // non-env top-level keys (hooks, permissions, apiKeyHelper, ...) survive.
   // Writing `flat` back as the whole file silently dropped them (data loss).
-  const flat = (existing.env && typeof existing.env === 'object'
-    ? existing.env
-    : existing) as Record<string, unknown>;
+  const flat = selectSettingsTarget(existing);
 
   // Phase 1d: write the new canonical settings keys. Legacy
   // `CLAUDE_MEM_SERVER_BETA_*` keys are dual-accepted by reads in
@@ -165,6 +220,11 @@ export function persistServerSettings(
   flat.CLAUDE_MEM_SERVER_PROJECT_ID = values.projectId;
   if (values.serverBaseUrl) {
     flat.CLAUDE_MEM_SERVER_URL = values.serverBaseUrl;
+  }
+  if (values.previousApiKeyId) {
+    flat.CLAUDE_MEM_SERVER_PREVIOUS_API_KEY_ID = values.previousApiKeyId;
+  } else {
+    delete flat.CLAUDE_MEM_SERVER_PREVIOUS_API_KEY_ID;
   }
 
   // Write the full document (via the atomic temp-file+rename writer), then
@@ -179,6 +239,7 @@ export function persistServerSettings(
   } catch {
     // Non-POSIX filesystems may reject chmod; settings file remains readable.
   }
+  return true;
 }
 
 export function createRawApiKey(): string {

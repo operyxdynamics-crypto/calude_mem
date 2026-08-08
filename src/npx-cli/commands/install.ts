@@ -10,7 +10,7 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
-import { parseJsonWithBom, writeJsonFileAtomic as writeSettingsJsonAtomic } from '../../shared/atomic-json.js';
+import { parseJsonWithBom, selectSettingsTarget, writeJsonFileAtomic as writeSettingsJsonAtomic } from '../../shared/atomic-json.js';
 import { loadClaudeMemEnv, saveClaudeMemEnv } from '../../shared/EnvManager.js';
 import { ensureWorkerStarted, type WorkerStartResult } from '../../services/worker-spawner.js';
 import { formatHostForUrl } from '../../shared/worker-utils.js';
@@ -214,13 +214,20 @@ function registerPlugin(version: string): void {
   writeJsonFileAtomic(installedPluginsPath(), installedPlugins);
 }
 
-function enablePluginInClaudeSettings(): void {
-  const settings = readJsonSafe<Record<string, any>>(claudeSettingsPath(), {});
+export function enablePluginInClaudeSettings(settingsPath = claudeSettingsPath()): void {
+  const parsed = readJsonSafe<unknown>(settingsPath, {});
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Claude Code settings.json is not a JSON object. Repair or restore the file and rerun the installer.');
+  }
+  const settings = parsed as Record<string, any>;
 
-  if (!settings.enabledPlugins) settings.enabledPlugins = {};
+  if (settings.enabledPlugins === undefined) settings.enabledPlugins = {};
+  if (settings.enabledPlugins === null || typeof settings.enabledPlugins !== 'object' || Array.isArray(settings.enabledPlugins)) {
+    throw new Error('Claude Code settings.json has a non-object enabledPlugins value. Repair or restore the file and rerun the installer.');
+  }
   settings.enabledPlugins['claude-mem@thedotmack'] = true;
 
-  writeJsonFileAtomic(claudeSettingsPath(), settings);
+  writeJsonFileAtomic(settingsPath, settings);
 }
 
 /**
@@ -237,7 +244,16 @@ function enablePluginInClaudeSettings(): void {
  */
 export function disableClaudeAutoMemory(): boolean {
   const settings = readJsonSafe<Record<string, any>>(claudeSettingsPath(), {});
-  const env = (settings.env && typeof settings.env === 'object') ? settings.env : {};
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('Claude Code settings.json is not a JSON object. Repair or restore the file and rerun the installer.');
+  }
+  if (
+    settings.env !== undefined
+    && (settings.env === null || typeof settings.env !== 'object' || Array.isArray(settings.env))
+  ) {
+    throw new Error('Claude Code settings.json has a non-object env value. Repair or restore the file and rerun the installer.');
+  }
+  const env = (settings.env ?? {}) as Record<string, unknown>;
 
   if (env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === '1') {
     return false;
@@ -769,8 +785,10 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
   }, summary);
 }
 
-function mergeSettings(updates: Record<string, string>): boolean {
-  const path = USER_SETTINGS_PATH;
+export function mergeSettings(
+  updates: Record<string, string>,
+  settingsPath: string = USER_SETTINGS_PATH,
+): boolean {
   try {
     // Read the FULL document so we can write it back intact. The
     // Claude-Code-style settings.json wraps env vars in a top-level `env`
@@ -783,39 +801,65 @@ function mergeSettings(updates: Record<string, string>): boolean {
     //
     // Track whether the file uses the env-nested shape so we mutate only the
     // relevant subtree and preserve every other top-level key on write.
+    // When the existing file can't be parsed or isn't a non-array object,
+    // refuse the write and leave the bytes untouched.
     let document: Record<string, unknown> = {};
-    let envNested = false;
-    if (existsSync(path)) {
+    if (existsSync(settingsPath)) {
+      let parsed: unknown;
       try {
-        const parsed = parseJsonWithBom(readFileSync(path, 'utf-8'));
-        if (parsed && typeof parsed === 'object') {
-          document = parsed as Record<string, unknown>;
-          envNested = typeof document.env === 'object' && document.env !== null;
-        }
+        parsed = parseJsonWithBom(readFileSync(settingsPath, 'utf-8'));
       } catch (parseError: unknown) {
-        console.warn('[install] Failed to parse existing settings.json, starting from empty:', parseError instanceof Error ? parseError.message : String(parseError));
-        document = {};
+        console.warn(
+          '[install] Failed to parse existing settings.json, leaving file unchanged.',
+          'Repair or restore the file and rerun the installer:',
+          parseError instanceof Error ? parseError.message : String(parseError),
+        );
+        return false;
       }
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed)
+      ) {
+        console.warn(
+          '[install] Existing settings.json is not a JSON object, leaving file unchanged.',
+          'Repair or restore the file and rerun the installer.',
+        );
+        return false;
+      }
+      document = parsed as Record<string, unknown>;
     } else {
-      const dir = dirname(path);
+      const dir = dirname(settingsPath);
       if (!existsSync(dir)) {
         mkdirSync(dir, { recursive: true });
       }
     }
 
-    const target = envNested
-      ? (document.env as Record<string, unknown>)
-      : document;
+    const target = selectSettingsTarget(document);
     for (const [key, value] of Object.entries(updates)) {
       target[key] = value;
     }
 
-    writeSettingsJsonAtomic(path, document);
+    writeSettingsJsonAtomic(settingsPath, document);
     return true;
   } catch (error: unknown) {
-    log.error(`Failed to write settings to ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    log.error(`Failed to write settings to ${settingsPath}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
+}
+
+function mergeSettingsOrWarn(
+  updates: Record<string, string>,
+  description: string,
+): boolean {
+  const wrote = mergeSettings(updates);
+  if (!wrote) {
+    log.warn(
+      `Could not save ${description} to ~/.claude-mem/settings.json. `
+        + 'Repair or restore the file and rerun the installer.',
+    );
+  }
+  return wrote;
 }
 
 type ProviderId = 'claude' | 'gemini' | 'openrouter';
@@ -858,7 +902,25 @@ function resolveClaudeAuthMethod(): 'subscription' | 'api-key' | 'gateway' {
 
 const DEFAULT_SERVER_RUNTIME_BASE_URL = 'http://127.0.0.1:37877';
 
-async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
+function persistRuntimeOrAbort(
+  runtime: RuntimeId,
+  summary: InstallSummary,
+): void {
+  const wrote = mergeSettingsOrWarn(
+    { CLAUDE_MEM_RUNTIME: runtime },
+    `the ${runtime} runtime selection`,
+  );
+  if (!wrote) {
+    installerError(ErrorSeverity.ABORT, {
+      component: 'runtime-settings',
+      phase: 'runtime-selection',
+      cause: new Error(`Could not persist the ${runtime} runtime selection`),
+      remediation: 'Repair or restore ~/.claude-mem/settings.json, then rerun the installer.',
+    }, summary);
+  }
+}
+
+async function promptRuntime(options: InstallOptions, summary: InstallSummary): Promise<RuntimeId> {
   // #2543 — non-interactive runtime selection via `--runtime`. When the flag is
   // present we never prompt and never fall back to the worker path: we resolve
   // the requested runtime deterministically and, for the server runtime, plan +
@@ -870,15 +932,15 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
       process.exit(1);
     }
     if (requested === 'server') {
-      await setupServerRuntimeNonInteractive(options);
+      await setupServerRuntimeNonInteractive(options, summary);
       return 'server';
     }
-    mergeSettings({ CLAUDE_MEM_RUNTIME: 'worker' });
+    persistRuntimeOrAbort('worker', summary);
     return 'worker';
   }
 
   if (!isInteractive) {
-    mergeSettings({ CLAUDE_MEM_RUNTIME: 'worker' });
+    persistRuntimeOrAbort('worker', summary);
     return 'worker';
   }
 
@@ -896,9 +958,7 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
     process.exit(0);
   }
 
-  mergeSettings({
-    CLAUDE_MEM_RUNTIME: selected,
-  });
+  persistRuntimeOrAbort(selected, summary);
 
   if (selected === 'server') {
     await maybeBootstrapServerApiKey();
@@ -911,10 +971,21 @@ async function promptRuntime(options: InstallOptions): Promise<RuntimeId> {
 // provisioner executes); key generation reuses the same bootstrap path as the
 // interactive flow (createServerApiKey via server-bootstrap), and the IDE MCP
 // config target is recorded in settings so hooks resolve the server runtime.
-async function setupServerRuntimeNonInteractive(options: InstallOptions): Promise<void> {
+async function setupServerRuntimeNonInteractive(options: InstallOptions, summary: InstallSummary): Promise<void> {
   const serverBaseUrl = (options.serverUrl ?? '').trim() || DEFAULT_SERVER_RUNTIME_BASE_URL;
 
-  mergeSettings({ CLAUDE_MEM_RUNTIME: 'server', CLAUDE_MEM_SERVER_URL: serverBaseUrl });
+  const wrote = mergeSettingsOrWarn(
+    { CLAUDE_MEM_RUNTIME: 'server', CLAUDE_MEM_SERVER_URL: serverBaseUrl },
+    'the server runtime selection',
+  );
+  if (!wrote) {
+    installerError(ErrorSeverity.ABORT, {
+      component: 'runtime-settings',
+      phase: 'runtime-selection',
+      cause: new Error('Could not persist the server runtime selection'),
+      remediation: 'Repair or restore ~/.claude-mem/settings.json, then rerun the installer.',
+    }, summary);
+  }
 
   log.info(
     'Server runtime selected. Bring up the bundled stack with '
@@ -955,18 +1026,32 @@ async function maybeBootstrapServerApiKey(): Promise<void> {
 }
 
 async function bootstrapAndPersistServerApiKey(): Promise<void> {
-  const { bootstrapServerApiKey, persistServerSettings } = await import(
+  const { bootstrapServerApiKey, persistServerSettings, revokeServerApiKey } = await import(
     '../../services/hooks/server-bootstrap.js'
   );
   const result = await bootstrapServerApiKey();
-  persistServerSettings(USER_SETTINGS_PATH, {
-    apiKey: result.rawKey,
-    projectId: result.projectId,
-  });
-  log.info(
-    `Provisioned local hook API key (project=${result.projectId.slice(0, 8)}…). `
-      + 'Settings saved with mode 0600.',
-  );
+  let persisted = false;
+  try {
+    persisted = persistServerSettings(USER_SETTINGS_PATH, {
+      apiKey: result.rawKey,
+      projectId: result.projectId,
+    });
+  } catch {
+    await revokeServerApiKey(result.apiKeyId).catch(() => undefined);
+    throw new Error('settings.json could not be updated');
+  }
+  if (persisted) {
+    log.info(
+      `Provisioned local hook API key (project=${result.projectId.slice(0, 8)}…). `
+        + 'Settings saved with mode 0600.',
+    );
+  } else {
+    await revokeServerApiKey(result.apiKeyId).catch(() => undefined);
+    console.warn(
+      '[install] Server API key provisioned but settings.json could not be updated. '
+        + 'Repair or restore ~/.claude-mem/settings.json and rerun the installer.',
+    );
+  }
 }
 
 /**
@@ -995,10 +1080,10 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
 
   const persistClaudeProvider = (authMethod?: 'subscription' | 'api-key' | 'gateway') => {
     const resolvedAuthMethod = authMethod ?? resolveClaudeAuthMethod();
-    const wrote = mergeSettings({
+    const wrote = mergeSettingsOrWarn({
       CLAUDE_MEM_PROVIDER: 'claude',
       CLAUDE_MEM_CLAUDE_AUTH_METHOD: resolvedAuthMethod,
-    });
+    }, 'Claude Agent SDK configuration');
     if (wrote) log.info('Saved Claude Agent SDK configuration to ~/.claude-mem/settings.json');
   };
 
@@ -1111,7 +1196,7 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
         persistClaudeProvider();
         return 'claude';
       }
-      const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: options.provider });
+      const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_PROVIDER: options.provider }, `provider=${options.provider}`);
       if (wrote) log.info(`Saved provider=${options.provider} to ~/.claude-mem/settings.json`);
       log.warn(`Provider=${options.provider} requested non-interactively. API key prompt skipped — set CLAUDE_MEM_${options.provider.toUpperCase()}_API_KEY and CLAUDE_MEM_PROVIDER in settings.json or env manually if not already set.`);
       return options.provider;
@@ -1234,7 +1319,7 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
 
   const existingKey = getSetting(keyEnvName as keyof SettingsDefaults) as string | undefined;
   if (existingKey && existingKey.trim().length > 0) {
-    const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: selectedProvider });
+    const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_PROVIDER: selectedProvider }, `provider=${selectedProvider}`);
     if (wrote) log.info(`Saved provider=${selectedProvider} to ~/.claude-mem/settings.json`);
     return selectedProvider;
   }
@@ -1252,10 +1337,10 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
   }
 
   const apiKey = String(apiKeyResult).trim();
-  const wrote = mergeSettings({
+  const wrote = mergeSettingsOrWarn({
     CLAUDE_MEM_PROVIDER: selectedProvider,
     [keyEnvName]: apiKey,
-  });
+  }, `provider=${selectedProvider}`);
   if (wrote) {
     log.info(`Saved provider=${selectedProvider} to ~/.claude-mem/settings.json`);
   }
@@ -1276,14 +1361,14 @@ async function promptClaudeModel(options: InstallOptions): Promise<void> {
         `Unknown Claude model: ${options.model}. Allowed: ${[...allowed].join(', ')}`,
       );
     }
-    const wrote = mergeSettings({ CLAUDE_MEM_MODEL: options.model });
+    const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_MODEL: options.model }, `model=${options.model}`);
     if (wrote) {
       log.info(`Saved Claude model=${options.model} to ~/.claude-mem/settings.json`);
     }
     return;
   }
   if (options.model && allowCustomModel) {
-    const wrote = mergeSettings({ CLAUDE_MEM_MODEL: options.model });
+    const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_MODEL: options.model }, `model=${options.model}`);
     if (wrote) {
       log.info(`Saved gateway model=${options.model} to ~/.claude-mem/settings.json`);
     }
@@ -1308,7 +1393,7 @@ async function promptClaudeModel(options: InstallOptions): Promise<void> {
     }
 
     const selectedModel = String(result).trim();
-    const wrote = mergeSettings({ CLAUDE_MEM_MODEL: selectedModel });
+    const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_MODEL: selectedModel }, `model=${selectedModel}`);
     if (wrote) {
       log.info(`Saved gateway model=${selectedModel} to ~/.claude-mem/settings.json`);
     }
@@ -1333,7 +1418,7 @@ async function promptClaudeModel(options: InstallOptions): Promise<void> {
   }
   const selectedModel = result as string;
 
-  const wrote = mergeSettings({ CLAUDE_MEM_MODEL: selectedModel });
+  const wrote = mergeSettingsOrWarn({ CLAUDE_MEM_MODEL: selectedModel }, `model=${selectedModel}`);
   if (wrote) {
     log.info(`Saved Claude model=${selectedModel} to ~/.claude-mem/settings.json`);
   }
@@ -1454,7 +1539,7 @@ async function promptCmemOnlineOptIn(version: string): Promise<void> {
     // reached the service, quietly retry once now and record the result.
     if (!prior.sent) {
       const ok = await submitOnlineSignup({ email: prior.email, note: prior.note, version });
-      if (ok) mergeSettings({ CLAUDE_MEM_ONLINE_SIGNUP_SENT: 'true' });
+      if (ok) mergeSettingsOrWarn({ CLAUDE_MEM_ONLINE_SIGNUP_SENT: 'true' }, 'the signup delivery status');
     }
     return;
   }
@@ -1497,12 +1582,16 @@ async function promptCmemOnlineOptIn(version: string): Promise<void> {
   const ok = await submitOnlineSignup({ email, note, version });
   // Persist locally regardless of the network result so we never re-prompt;
   // a failed send is retried silently on the next install (see above).
-  mergeSettings({
+  const persisted = mergeSettings({
     CLAUDE_MEM_ONLINE_SIGNUP_EMAIL: email,
     CLAUDE_MEM_ONLINE_SIGNUP_NOTE: note,
     CLAUDE_MEM_ONLINE_SIGNUP_AT: new Date().toISOString(),
     CLAUDE_MEM_ONLINE_SIGNUP_SENT: ok ? 'true' : 'false',
   });
+  if (!persisted) {
+    spin.stop('Could not save signup details. Repair or restore ~/.claude-mem/settings.json and rerun the installer.');
+    return;
+  }
   if (ok) {
     spin.stop(`You're on the list — we'll email ${styleText('cyan', email)} your CMEM Online link.`);
   } else {
@@ -1627,7 +1716,7 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     selectedIDEs = ['claude-code'];
   }
 
-  const selectedRuntime = await promptRuntime(options);
+  const selectedRuntime = await promptRuntime(options, summary);
   const selectedProvider = await promptProvider(options);
   if (selectedProvider === 'claude') {
     await promptClaudeModel(options);
@@ -1768,10 +1857,11 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   if (autoMemoryChoice === 'disable') {
     try {
       const wrote = disableClaudeAutoMemory();
-      autoMemoryStatus = wrote ? 'disabled' : 'already-disabled';
       if (wrote) {
+        autoMemoryStatus = 'disabled';
         log.success('Claude Code: auto-memory disabled (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1).');
       } else {
+        autoMemoryStatus = 'already-disabled';
         log.info('Claude Code: auto-memory already disabled, leaving settings.json untouched.');
       }
     } catch (error: unknown) {
